@@ -1,0 +1,11 @@
+{
+  "name": "shashka",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.x" },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test.ts",
+    "start": "node --experimental-strip-types server.ts"
+  },
+  "dependencies": { "socket.io": "4.8.1", "pg": "8.13.1" }
+}

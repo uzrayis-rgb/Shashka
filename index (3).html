@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="uz">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shashka</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<style>
+body{margin:0;padding:12px;font-family:system-ui,sans-serif;background:#17212b;color:#fff;text-align:center}
+main{max-width:480px;margin:auto}
+button{display:block;width:100%;margin:8px 0;padding:14px;border:0;border-radius:12px;background:#2b95d6;color:#fff;font-size:17px}
+.alt{background:#2f3d4c}
+[hidden]{display:none!important}
+#board{display:grid;grid-template-columns:repeat(8,1fr)}
+.sq{position:relative;aspect-ratio:1;background:#eed9b6}
+.dark{background:#8b5a3c}
+.pc{position:absolute;inset:10%;border-radius:50%;box-shadow:0 3px 4px #0008;display:grid;place-items:center;font-size:20px;z-index:1}
+.w{background:radial-gradient(circle at 35% 30%,#fff,#c8c8c8);color:#a67c00}
+.b{background:radial-gradient(circle at 35% 30%,#555,#0d0d0d);color:#ffd54a}
+.sel{box-shadow:inset 0 0 0 4px #ffd54a}
+.to::after{content:"";position:absolute;inset:35%;border-radius:50%;background:#3ddc84}
+</style>
+<main>
+<h2>Shashka</h2>
+<p id="msg">Ulanmoqda… (1 daqiqagacha)</p>
+<section id="menu">
+  <button onclick="send('quick')">⚡ Tezkor o‘yin</button>
+  <button onclick="send('invite')">👥 Do‘st bilan o‘ynash</button>
+  <button class="alt" onclick="openStats('top')">🏆 Reyting</button>
+  <button class="alt" onclick="openStats('profile')">👤 Profil</button>
+  <button class="alt" onclick="show('rules')">📖 O‘yin qoidalari</button>
+</section>
+<section id="wait" hidden>
+  <button id="share" hidden>📨 Do‘stga yuborish</button>
+  <button class="alt" onclick="send('cancel');show('menu');say('')">Bekor qilish</button>
+</section>
+<section id="rules" hidden>
+  <p>Oq donalar boshlaydi. Oddiy dona oldinga bir katak yuradi, oldinga ham, orqaga ham uradi. Urish majburiy va oxirigacha davom etadi. Oxirgi qatorga yetgan dona damka bo‘ladi va diagonal bo‘ylab uzoqqa yuradi. Yurolmay qolgan o‘yinchi yutqazadi.</p>
+  <button onclick="show('menu')">Orqaga</button>
+</section>
+<section id="info" hidden>
+  <img id="photo" width="96" height="96" alt="" style="border-radius:50%" hidden>
+  <div id="rows"></div>
+  <button onclick="show('menu');say('')">Orqaga</button>
+</section>
+<section id="game" hidden>
+  <div id="board"></div>
+  <button id="draw" class="alt"></button>
+  <button id="resign" class="alt">🏳 Taslim bo‘lish</button>
+  <button id="back" onclick="show('menu');say('')">Menyuga</button>
+  <p id="hist"></p>
+</section>
+</main>
+<script>
+const tg = Telegram.WebApp; tg.ready(); tg.expand();
+const me = tg.initDataUnsafe.user?.id;
+const $ = id => document.getElementById(id);
+const socket = io({ auth: { initData: tg.initData } });
+let st, link, pick = [], seen = "", code = new URLSearchParams(location.search).get("code");
+const show = id => ["menu", "wait", "rules", "game", "info"].forEach(s => $(s).hidden = s !== id);
+const say = t => $("msg").textContent = t;
+const mine = () => st.w === me ? "w" : "b";
+const flip = i => mine() === "w" ? i : 63 - i;
+const match = path => st.moves.filter(m => path.every((x, k) => m[k] === x));
+
+function send(event, arg = null) {
+  socket.emit(event, arg, r => {
+    if (r.error) { if (!(event === "join" && st)) say(r.error); return; }
+    if (r.link) link = r.link;
+    if (event === "quick" && r.waiting) { show("wait"); $("share").hidden = true; say("Raqib qidirilmoqda…"); }
+  });
+}
+function openStats(kind) {
+  show("info"); $("rows").replaceChildren(); $("photo").hidden = true; say("Yuklanmoqda…");
+  socket.emit("stats", null, r => {
+    const m = r.me;
+    if (r.error || !m) return say(r.error || "Profil topilmadi, qayta oching");
+    say(kind === "top" ? "🏆 Reyting" : "👤 Profil");
+    const lines = kind === "top"
+      ? (r.top.length ? r.top.map((p, i) => `${i + 1}. ${p.name}${p.me ? " (siz)" : ""}: ${p.wins} g‘alaba, ${p.points} ochko`) : ["Hozircha o‘yinlar yo‘q"])
+      : [m.name, m.username ? "@" + m.username : "", `O‘yinlar: ${m.played}`, `G‘alabalar: ${m.wins}`, `Mag‘lubiyatlar: ${m.losses}`, `Duranglar: ${m.draws}`, `Reyting ochkolari: ${m.points}`];
+    $("rows").replaceChildren(...lines.map(t => Object.assign(document.createElement("p"), { textContent: t })));
+    if (kind === "profile" && m.photo) { $("photo").src = m.photo; $("photo").hidden = false; }
+  });
+}
+function render() {
+  const next = pick.length ? match(pick).map(m => m[pick.length]) : [];
+  $("board").replaceChildren(...Array.from({ length: 64 }, (_, n) => {
+    const i = flip(n), el = document.createElement("div"), p = st.board[i];
+    el.className = "sq" + ((Math.floor(i / 8) + i % 8) % 2 ? " dark" : "") +
+      (pick.includes(i) ? " sel" : "") + (next.includes(i) ? " to" : "");
+    if (p) {
+      const piece = el.appendChild(document.createElement("div"));
+      piece.className = "pc " + p.c;
+      piece.textContent = p.k ? "♛" : "";
+    }
+    el.onclick = () => tap(i);
+    return el;
+  }));
+}
+function tap(i) {
+  if (st.result || st.turn !== mine()) return;
+  if (pick.length && match([...pick, i]).length) {
+    pick.push(i);
+    if (match(pick).some(m => m.length === pick.length)) { send("move", { id: st.id, path: pick }); pick = []; }
+  } else pick = match([i]).length ? [i] : [];
+  render();
+}
+function animate(move) {
+  const path = move.split(/[-:]/).map(s => (8 - s[1]) * 8 + "abcdefgh".indexOf(s[0]));
+  const cell = i => $("board").children[flip(i)];
+  const end = cell(path.at(-1));
+  end.firstChild?.animate(path.map(i => ({ transform:
+    `translate(${cell(i).offsetLeft - end.offsetLeft}px,${cell(i).offsetTop - end.offsetTop}px)` })), 220 * (path.length - 1));
+}
+socket.on("state", s => {
+  st = s; pick = [];
+  if (!s.b) { show("wait"); $("share").hidden = false; return say("Do‘stingiz kutilmoqda…"); }
+  show("game"); render();
+  const key = s.id + s.history.length;
+  if (s.history.length && key !== seen) animate(s.history.at(-1));
+  seen = key;
+  say(s.result
+    ? (s.result === "draw" ? "🤝 Durang" : s.result === mine() ? "🏆 Siz yutdingiz!" : "Siz yutqazdingiz")
+    : (s.turn === mine() ? "Sizning navbatingiz" : "Raqib yurmoqda…") + (mine() === "w" ? " (oq)" : " (qora)"));
+  $("draw").hidden = $("resign").hidden = !!s.result;
+  $("back").hidden = !s.result;
+  $("draw").textContent = s.drawBy === me ? "Durang taklifi yuborildi" : s.drawBy ? "🤝 Durangni qabul qilish" : "🤝 Durang taklif qilish";
+  $("hist").textContent = s.history.map((m, i) => `${i + 1}. ${m}`).join("   ");
+});
+socket.on("connect", () => { say(""); if (code) { send("join", code); code = null; } });
+socket.on("connect_error", e => say(e.message === "Ruxsat yo‘q" ? "O‘yinni Telegram bot orqali oching" : "Ulanmoqda…"));
+socket.on("left", () => say("Raqib chiqib ketdi, qaytishini kuting"));
+$("share").onclick = () => tg.openTelegramLink("https://t.me/share/url?url=" + encodeURIComponent(link) + "&text=" + encodeURIComponent("Shashka o‘ynaymizmi?"));
+$("resign").onclick = () => tg.showConfirm("Taslim bo‘lasizmi?", ok => ok && send("resign", st.id));
+$("draw").onclick = () => send("draw", st.id);
+</script>
