@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Server } from "socket.io";
-import { legalMoves } from "./engine.ts";
+import { legalMoves, play, type Game } from "./engine.ts";
 import { Rooms, type Room } from "./rooms.ts";
 import { initDb, saveUser, saveResult, stats } from "./db.ts";
 
@@ -91,17 +91,37 @@ io.use((s, next) => {
   catch { next(new Error("Ruxsat yo‘q")); }
 });
 
+const people = new Map<number, { name: string; photo?: string }>();
+
+// Bot: 4 qadam oldinni materialga qarab hisoblaydi
+function score(g: Game, depth: number): number {
+  if (g.result) return g.result === "draw" ? 0 : -1000 - depth;
+  if (!depth) return g.board.reduce((n, p) => p ? n + (p.c === g.turn ? 1 : -1) * (p.k ? 3 : 1) : n, 0);
+  return Math.max(...legalMoves(g).map(m => -score(play(g, g.turn, m.path), depth - 1)));
+}
+function botMove(r: Room) {
+  if (r.game.turn !== "b" || r.game.result) return;
+  const best = legalMoves(r.game)
+    .map(m => ({ path: m.path, v: -score(play(r.game, "b", m.path), 3) + Math.random() / 2 }))
+    .sort((a, b) => b.v - a.v)[0];
+  r.game = play(r.game, "b", best.path);
+  send(r);
+}
+
 function send(r: Room) {
+  if (r.b === 0 && r.game.turn === "b" && !r.game.result) setTimeout(() => botMove(r), 700);
   const { board, turn, result, history } = r.game;
   const to = [`u:${r.w}`, ...(r.b ? [`u:${r.b}`] : [])];
   if (r.game.result && r.b) saveResult(r).catch(console.error);
-  io.to(to).emit("state", { id: r.id, w: r.w, b: r.b, board, turn, result, history, drawBy: r.drawBy, moves: legalMoves(r.game).map(m => m.path) });
+  io.to(to).emit("state", { id: r.id, w: r.w, b: r.b, board, turn, result, history, drawBy: r.drawBy, players: [people.get(r.w), r.b === 0 ? { name: "🤖 Bot" } : people.get(r.b!)], moves: legalMoves(r.game).map(m => m.path) });
 }
 
 io.on("connection", s => {
   const uid: number = s.data.uid;
   s.join(`u:${uid}`);
   saveUser(s.data.user).catch(console.error);
+  const u = s.data.user;
+  people.set(uid, { name: [u.first_name, u.last_name].filter(Boolean).join(" "), photo: u.photo_url });
   s.on("stats", async (_: unknown, ack: unknown) => {
     if (typeof ack !== "function") return;
     try { ack(await stats(uid)); } catch (e) { console.error(e); ack({ error: "Baza ishlamayapti" }); }
@@ -121,12 +141,17 @@ io.on("connection", s => {
   const gate = async () => {
     if (!(await subscribed(uid))) throw new Error("Avval kanallarga obuna bo‘ling");
   };
-  on("quick", async () => { await gate(); return rooms.quickMatch(uid); });
-  on("invite", async () => { await gate(); return rooms.createInvite(uid); });
-  on("join", async code => { await gate(); return rooms.join(uid, String(code)); });
+  on("quick", async () => { await gate(); dropBot(); return rooms.quickMatch(uid); });
+  on("invite", async () => { await gate(); dropBot(); return rooms.createInvite(uid); });
+  on("join", async code => { await gate(); dropBot(); return rooms.join(uid, String(code)); });
   on("move", a => rooms.move(uid, String(a?.id), Array.isArray(a?.path) ? a.path : []));
   on("resign", id => rooms.resign(uid, String(id)));
   on("draw", id => rooms.draw(uid, String(id)));
+  const dropBot = () => { const r = rooms.active(uid); if (r?.b === 0) r.game = { ...r.game, result: "b" }; };
+  on("bot", async () => {
+    await gate();
+    return rooms.active(uid) ?? (rooms["leaveQueue"](uid), rooms["add"](uid, 0, null));
+  });
   on("cancel", () => { rooms["leaveQueue"](uid); return null; });
   s.on("disconnect", () => {
     if (io.sockets.adapter.rooms.has(`u:${uid}`)) return;
