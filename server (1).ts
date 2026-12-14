@@ -1,0 +1,139 @@
+import { createServer } from "node:http";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Server } from "socket.io";
+import { legalMoves } from "./engine.ts";
+import { Rooms, type Room } from "./rooms.ts";
+
+const env = process.env;
+const TOKEN = env.BOT_TOKEN ?? "";
+const CHANNELS = (env.CHANNELS ?? "").split(",").map(s => s.trim()).filter(Boolean);
+if (!TOKEN || !CHANNELS.length) throw new Error("BOT_TOKEN va CHANNELS kiritilmagan");
+const WEBAPP = env.WEBAPP_URL ?? env.RENDER_EXTERNAL_URL;
+const page = readFileSync(new URL("./index.html", import.meta.url));
+const SECRET = createHash("sha256").update(TOKEN).digest("hex");
+const rooms = new Rooms();
+const botName: string = (await tg("getMe")).username;
+
+async function tg(method: string, body: object = {}): Promise<any> {
+  const res = await fetch(`${env.TG_API ?? "https://api.telegram.org"}/bot${TOKEN}/${method}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data: any = await res.json();
+  if (!data.ok) throw new Error(`${method}: ${data.description}`);
+  return data.result;
+}
+
+async function subscribed(user_id: number) {
+  for (const chat_id of CHANNELS) {
+    try {
+      const m = await tg("getChatMember", { chat_id, user_id });
+      if (!["creator", "administrator", "member"].includes(m.status) && !m.is_member) return false;
+    } catch (e) { console.error(e); return false; }
+  }
+  return true;
+}
+
+async function welcome(chat_id: number, user_id: number, code = "") {
+  const say = (text: string, buttons?: object[][]) =>
+    tg("sendMessage", { chat_id, text, reply_markup: buttons && { inline_keyboard: buttons } });
+  if (!(await subscribed(user_id)))
+    return say("O‘ynash uchun kanallarga obuna bo‘ling:", [
+      ...CHANNELS.map((c, i) => [{ text: `📢 ${i + 1}-kanal`, url: `https://t.me/${c.slice(1)}` }]),
+      [{ text: "✅ Tekshirish", callback_data: `check:${code}` }],
+    ]);
+  if (!WEBAPP) return say("✅ Obuna tasdiqlandi. O‘yin taxtasi tez orada qo‘shiladi.");
+  const url = code ? `${WEBAPP}?code=${encodeURIComponent(code)}` : WEBAPP;
+  return say("✅ Tayyor!", [[{ text: "⚡ O‘ynash", web_app: { url } }]]);
+}
+
+async function onUpdate(u: any) {
+  const q = u.callback_query;
+  if (q?.data?.startsWith("check:")) {
+    await tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
+    return welcome(q.from.id, q.from.id, q.data.slice(6));
+  }
+  const m = u.message;
+  if (m?.chat.type === "private" && m.text?.startsWith("/start"))
+    return welcome(m.chat.id, m.from.id, m.text.split(" ")[1]?.slice(0, 32));
+}
+
+// Telegram Mini App foydalanuvchisini tekshirish
+function verify(initData: string): number {
+  const p = new URLSearchParams(initData);
+  const hash = Buffer.from(p.get("hash") ?? "", "hex");
+  p.delete("hash");
+  const check = [...p].map(([k, v]) => `${k}=${v}`).sort().join("\n");
+  const key = createHmac("sha256", "WebAppData").update(TOKEN).digest();
+  const good = createHmac("sha256", key).update(check).digest();
+  if (hash.length !== good.length || !timingSafeEqual(hash, good)) throw new Error("Ruxsat yo‘q");
+  if (Date.now() / 1000 - Number(p.get("auth_date")) > 86400) throw new Error("Sessiya eskirgan");
+  return JSON.parse(p.get("user")!).id;
+}
+
+const http = createServer((req, res) => {
+  if (req.method === "GET" && req.url?.split("?")[0] === "/")
+    return void res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page);
+  if (req.method !== "POST" || req.url !== "/tg") return void res.end("Shashka server ishlayapti");
+  if (req.headers["x-telegram-bot-api-secret-token"] !== SECRET) return void res.writeHead(401).end();
+  let body = "";
+  req.on("data", d => { body += d; if (body.length > 1e6) req.destroy(); });
+  req.on("end", () => {
+    res.end("ok");
+    Promise.resolve().then(() => onUpdate(JSON.parse(body))).catch(console.error);
+  });
+});
+
+const io = new Server(http, { cors: { origin: WEBAPP ? new URL(WEBAPP).origin : false } });
+io.use((s, next) => {
+  try { s.data.uid = verify(String(s.handshake.auth.initData)); next(); }
+  catch { next(new Error("Ruxsat yo‘q")); }
+});
+
+function send(r: Room) {
+  const { board, turn, result, history } = r.game;
+  const to = [`u:${r.w}`, ...(r.b ? [`u:${r.b}`] : [])];
+  io.to(to).emit("state", { id: r.id, w: r.w, b: r.b, board, turn, result, history, drawBy: r.drawBy, moves: legalMoves(r.game).map(m => m.path) });
+}
+
+io.on("connection", s => {
+  const uid: number = s.data.uid;
+  s.join(`u:${uid}`);
+  const current = rooms.active(uid);
+  if (current) send(current); // qayta ulanish
+  const on = (event: string, fn: (a: any) => Room | null | Promise<Room | null>) =>
+    s.on(event, async (arg: any, ack: any) => {
+      const reply = typeof ack === "function" ? ack : () => {};
+      try {
+        const r = await fn(arg);
+        if (r) send(r);
+        const link = r?.invite && r.w === uid ? `https://t.me/${botName}?start=${r.invite}` : undefined;
+        reply({ ok: true, waiting: !r, link });
+      } catch (e) { reply({ error: (e as Error).message }); }
+    });
+  const gate = async () => {
+    if (!(await subscribed(uid))) throw new Error("Avval kanallarga obuna bo‘ling");
+  };
+  on("quick", async () => { await gate(); return rooms.quickMatch(uid); });
+  on("invite", async () => { await gate(); return rooms.createInvite(uid); });
+  on("join", async code => { await gate(); return rooms.join(uid, String(code)); });
+  on("move", a => rooms.move(uid, String(a?.id), Array.isArray(a?.path) ? a.path : []));
+  on("resign", id => rooms.resign(uid, String(id)));
+  on("draw", id => rooms.draw(uid, String(id)));
+  on("cancel", () => { rooms["leaveQueue"](uid); return null; });
+  s.on("disconnect", () => {
+    if (io.sockets.adapter.rooms.has(`u:${uid}`)) return;
+    if (rooms["waiting"] === uid) rooms["waiting"] = null;
+    const r = rooms.active(uid);
+    if (r) io.to(`u:${r.w === uid ? r.b : r.w}`).emit("left");
+  });
+});
+
+http.listen(Number(env.PORT ?? 3000), async () => {
+  if (env.RENDER_EXTERNAL_URL)
+    await tg("setWebhook", {
+      url: `${env.RENDER_EXTERNAL_URL}/tg`, secret_token: SECRET,
+      allowed_updates: ["message", "callback_query"],
+    });
+  console.log("Bot tayyor:", botName);
+});
