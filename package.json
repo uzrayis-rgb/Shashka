@@ -1,2 +1,0 @@
-{ "name": "shashka-core", "private": true, "type": "module",
-  "scripts": { "test": "node --experimental-strip-types --test test.ts" } }
